@@ -28,3 +28,8 @@ make install   # Verify and sync MobSpotter/ to WoW Interface/AddOns/MobSpotter
 make build     # Verify and package dist/MobSpotter-<version>.zip
 make clean     # Remove dist/ and __pycache__/
 ```
+
+## Releases & CurseForge Packaging
+Releases run via `BigWigsMods/packager@v2.7.0` in [.github/workflows/ci-release.yml](.github/workflows/ci-release.yml) using `.pkgmeta` (`move-folders: MobSpotter/MobSpotter: MobSpotter` so the ZIP has a single top-level `MobSpotter/` folder).
+- Push a new `## Version:` in `MobSpotter/MobSpotter.toc` to `main` (auto-creates an annotated `v<version>` tag) or push a `v*` tag directly.
+- To enable automatic CurseForge uploads (WoW Forever `16001` is supported natively), add `## X-Curse-Project-ID: <id>` to `MobSpotter/MobSpotter.toc` and set the `CF_API_TOKEN` GitHub Actions secret. (Optional: `WAGO_API_TOKEN`, `WOWI_API_TOKEN`.)

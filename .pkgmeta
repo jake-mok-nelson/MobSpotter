@@ -1,5 +1,8 @@
 package-as: MobSpotter
 
+move-folders:
+  MobSpotter/MobSpotter: MobSpotter
+
 ignore:
   - .github
   - .gitignore
