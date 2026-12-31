@@ -13,11 +13,15 @@ local LIST_MAX_VISIBLE = 6
 local db
 local holder
 local btn
+local plateTargetBtn
 local listFrame
 local minimapBtn
 local pendingMacroUpdate = false
 local flashUntil = 0
 local spottedGUIDs = {}
+local lastTargetedGUID
+local fallbackCycleIndex = 0
+local lastTargetSkippedTapped = false
 
 local function IsSecret(v)
   return issecretvalue ~= nil and issecretvalue(v) or false
@@ -67,17 +71,84 @@ local function RemoveMobFromList(mobs, raw)
   return false, "missing", name
 end
 
-local function BuildMacroText(mobs, markIndex)
-  if type(mobs) ~= "table" or #mobs == 0 then return "" end
+local function SetRaidIcon(tex, idx)
+  if not tex then return end
+  local mark = tonumber(idx)
+  if not mark or mark < 1 or mark > 8 then mark = DEFAULT_MARK end
+  tex:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_" .. mark)
+  tex:SetTexCoord(0, 1, 0, 1)
+end
+
+local function IsTapDenied(unit)
+  if not unit or not UnitIsTapDenied then return false end
+  local ok, tapped = pcall(UnitIsTapDenied, unit)
+  return ok and Plain(tapped) == true
+end
+
+local function BuildMarkLines(markIndex)
   local mark = markIndex or DEFAULT_MARK
-  local lines = { "/cleartarget" }
-  for _, name in ipairs(mobs) do
-    lines[#lines + 1] = "/targetexact " .. name
-  end
   -- Use Blizzard's native /tm slash command inside the secure macro instead of SetRaidTarget().
-  lines[#lines + 1] = "/tm [@target,exists,nodead] 0"
-  lines[#lines + 1] = "/tm [@target,exists,nodead] " .. mark
+  return {
+    "/tm [@target,exists,nodead] 0",
+    "/tm [@target,exists,nodead] " .. mark,
+  }
+end
+
+local function BuildMacroText(mobs, markIndex, preferredIndex)
+  if type(mobs) ~= "table" or #mobs == 0 then return "" end
+  local count = #mobs
+  local lines = { "/cleartarget" }
+  -- Rotate so preferredIndex runs last, since the last matching /targetexact line wins.
+  local startIdx = (preferredIndex and preferredIndex >= 1 and preferredIndex <= count) and ((preferredIndex % count) + 1) or 1
+  for offset = 0, count - 1 do
+    local idx = ((startIdx - 1 + offset) % count) + 1
+    lines[#lines + 1] = "/targetexact " .. mobs[idx]
+  end
+  for _, line in ipairs(BuildMarkLines(markIndex)) do
+    lines[#lines + 1] = line
+  end
   return table.concat(lines, "\n")
+end
+
+local function BuildPlateMacroText(markIndex)
+  local lines = { "/click MobSpotterPlateTargetButton LeftButton 0" }
+  for _, line in ipairs(BuildMarkLines(markIndex)) do
+    lines[#lines + 1] = line
+  end
+  return table.concat(lines, "\n")
+end
+
+local function SelectNextMatch(mobs, candidates, lastGUID, skipTapped)
+  local eligible = {}
+  local sawTrackedPlate = false
+  if type(mobs) ~= "table" or #mobs == 0 or type(candidates) ~= "table" then
+    return nil, false
+  end
+  for _, c in ipairs(candidates) do
+    if c.unit and not c.dead and IsTrackedName(mobs, c.name) then
+      sawTrackedPlate = true
+      if not (skipTapped and c.tapDenied) then
+        eligible[#eligible + 1] = c
+      end
+    end
+  end
+  if #eligible == 0 then
+    return nil, sawTrackedPlate
+  end
+  table.sort(eligible, function(a, b)
+    local ka = a.guid or a.unit or ""
+    local kb = b.guid or b.unit or ""
+    if ka ~= kb then return ka < kb end
+    return (a.unit or "") < (b.unit or "")
+  end)
+  if lastGUID then
+    for i, c in ipairs(eligible) do
+      if c.guid == lastGUID then
+        return eligible[(i % #eligible) + 1], sawTrackedPlate
+      end
+    end
+  end
+  return eligible[1], sawTrackedPlate
 end
 
 local function Print(msg)
@@ -122,8 +193,8 @@ local function UpdateButtonVisual()
     else
       holder.label:SetTextColor(1, 0.82, 0)
     end
-    if SetRaidTargetIconTexture and db then
-      pcall(SetRaidTargetIconTexture, holder.icon, db.markIndex or DEFAULT_MARK)
+    if db then
+      SetRaidIcon(holder.icon, db.markIndex or DEFAULT_MARK)
     end
   end
   if minimapBtn and minimapBtn.icon and db then
@@ -134,7 +205,7 @@ local function UpdateButtonVisual()
   end
 end
 
-local function ApplyMacro()
+local function ApplyMacro(targetPlateUnit, skipAllTapped)
   if not btn then return end
   if InCombatLockdown() then
     pendingMacroUpdate = true
@@ -144,7 +215,14 @@ local function ApplyMacro()
   pendingMacroUpdate = false
   -- Scope macro attributes to LeftButton (1) so MiddleButton clicks never clear the target.
   btn:SetAttribute("type1", "macro")
-  btn:SetAttribute("macrotext1", BuildMacroText(db.mobs, db.markIndex))
+  if targetPlateUnit and plateTargetBtn then
+    plateTargetBtn:SetAttribute("unit", targetPlateUnit)
+    btn:SetAttribute("macrotext1", BuildPlateMacroText(db.markIndex))
+  elseif skipAllTapped then
+    btn:SetAttribute("macrotext1", "")
+  else
+    btn:SetAttribute("macrotext1", BuildMacroText(db.mobs, db.markIndex, fallbackCycleIndex > 0 and fallbackCycleIndex or nil))
+  end
   UpdateButtonVisual()
 end
 
@@ -217,6 +295,7 @@ RefreshListFrame = function()
   listFrame.clearBtn:SetEnabled(count > 0)
   listFrame.soundCB:SetChecked(db and db.soundEnabled ~= false)
   listFrame.lockCB:SetChecked(db and db.locked == true)
+  listFrame.skipTappedCB:SetChecked(db and db.skipTapped ~= false)
 
   for i, markBtn in ipairs(listFrame.markButtons) do
     markBtn.selected:SetShown(db and db.markIndex == i)
@@ -267,7 +346,7 @@ RefreshListFrame = function()
   end
 
   listFrame.scrollHint:SetShown(count > LIST_MAX_VISIBLE)
-  listFrame:SetHeight(124 + scrollHeight)
+  listFrame:SetHeight(146 + scrollHeight)
 end
 
 local function ToggleListFrame()
@@ -322,7 +401,7 @@ local function ToggleListFrame()
 
     local addBtn = CreateFrame("Button", nil, listFrame, "UIPanelButtonTemplate")
     addBtn:SetSize(76, 20)
-    addBtn:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10, 62)
+    addBtn:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10, 84)
     addBtn:SetText("+ Target")
     addBtn:SetScript("OnClick", function()
       local ok, reason, resolved = AddCurrentTarget()
@@ -341,6 +420,8 @@ local function ToggleListFrame()
     clearBtn:SetText("Clear")
     clearBtn:SetScript("OnClick", function()
       wipe(db.mobs)
+      lastTargetedGUID = nil
+      fallbackCycleIndex = 0
       ApplyMacro()
       Print("Cleared tracked mobs." .. (InCombatLockdown() and " (queued until combat ends)" or ""))
     end)
@@ -350,24 +431,39 @@ local function ToggleListFrame()
     for i = 1, 8 do
       local mb = CreateFrame("Button", nil, listFrame)
       mb:SetSize(22, 22)
-      mb:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10 + (i - 1) * 29, 34)
+      mb:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10 + (i - 1) * 29, 56)
       mb.selected = mb:CreateTexture(nil, "BACKGROUND")
       mb.selected:SetAllPoints()
-      mb.selected:SetColorTexture(0.31, 0.82, 0.77, 0.4)
+      mb.selected:SetColorTexture(0.31, 0.82, 0.77, 0.45)
       mb.selected:Hide()
+      local hl = mb:CreateTexture(nil, "HIGHLIGHT")
+      hl:SetAllPoints()
+      hl:SetColorTexture(1, 1, 1, 0.2)
       mb.icon = mb:CreateTexture(nil, "ARTWORK")
       mb.icon:SetPoint("TOPLEFT", 3, -3)
       mb.icon:SetPoint("BOTTOMRIGHT", -3, 3)
-      if SetRaidTargetIconTexture then
-        pcall(SetRaidTargetIconTexture, mb.icon, i)
-      end
+      SetRaidIcon(mb.icon, i)
       mb:SetScript("OnClick", function()
         db.markIndex = i
         ApplyMacro()
         if RefreshAllNameplates then RefreshAllNameplates() end
       end)
+      mb:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(MARK_NAMES[i] or ("Mark " .. i))
+        GameTooltip:Show()
+      end)
+      mb:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+      end)
       listFrame.markButtons[i] = mb
     end
+
+    local skipTappedCB = CreateCheckBox(listFrame, "Skip tapped mobs", function(checked)
+      db.skipTapped = checked
+    end)
+    skipTappedCB:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 8, 30)
+    listFrame.skipTappedCB = skipTappedCB
 
     local soundCB = CreateCheckBox(listFrame, "Sound", function(checked)
       db.soundEnabled = checked
@@ -435,9 +531,7 @@ local function RefreshPlate(plate, unit)
   end
   if show then
     local f = EnsurePlateIcon(plate)
-    if SetRaidTargetIconTexture then
-      pcall(SetRaidTargetIconTexture, f.tex, db.markIndex or DEFAULT_MARK)
-    end
+    SetRaidIcon(f.tex, db.markIndex or DEFAULT_MARK)
     f:Show()
   elseif plate.mobSpotterIcon then
     plate.mobSpotterIcon:Hide()
@@ -449,6 +543,24 @@ RefreshAllNameplates = function()
   for _, plate in ipairs(C_NamePlate.GetNamePlates(false) or {}) do
     RefreshPlate(plate, nil)
   end
+end
+
+local function CollectNameplateCandidates()
+  local candidates = {}
+  if not (C_NamePlate and C_NamePlate.GetNamePlates) then return candidates end
+  for _, plate in ipairs(C_NamePlate.GetNamePlates(false) or {}) do
+    local unit = GetPlateUnit(plate)
+    if unit and UnitExists(unit) then
+      candidates[#candidates + 1] = {
+        unit = unit,
+        guid = Plain(UnitGUID(unit)),
+        name = Plain(UnitName(unit)),
+        dead = UnitIsDead(unit) == true,
+        tapDenied = IsTapDenied(unit),
+      }
+    end
+  end
+  return candidates
 end
 
 local function SavePosition(frame)
@@ -500,6 +612,13 @@ local function CreateSpotterButton()
   end)
 
   -- Keep SecureActionButtonTemplate pure without BackdropTemplate or SetMovable to avoid UI taint.
+  plateTargetBtn = CreateFrame("Button", "MobSpotterPlateTargetButton", UIParent, "SecureActionButtonTemplate")
+  plateTargetBtn:SetSize(1, 1)
+  plateTargetBtn:Hide()
+  plateTargetBtn:RegisterForClicks("LeftButtonUp")
+  plateTargetBtn:SetAttribute("useOnKeyDown", false)
+  plateTargetBtn:SetAttribute("type", "target")
+
   btn = CreateFrame("Button", "MobSpotterButton", holder, "SecureActionButtonTemplate")
   btn:SetAllPoints(holder)
   btn:SetAttribute("useOnKeyDown", false)
@@ -556,6 +675,24 @@ local function CreateSpotterButton()
     GameTooltip:Hide()
   end)
 
+  btn:HookScript("PreClick", function(_, mouseButton, down)
+    if down or mouseButton ~= "LeftButton" then return end
+    lastTargetSkippedTapped = false
+    if InCombatLockdown() or #db.mobs == 0 then return end
+    local skipTapped = db.skipTapped ~= false
+    local chosen, sawTrackedPlate = SelectNextMatch(db.mobs, CollectNameplateCandidates(), lastTargetedGUID, skipTapped)
+    if chosen then
+      lastTargetedGUID = chosen.guid
+      ApplyMacro(chosen.unit, false)
+    elseif sawTrackedPlate and skipTapped then
+      lastTargetSkippedTapped = true
+      ApplyMacro(nil, true)
+    else
+      fallbackCycleIndex = (fallbackCycleIndex % #db.mobs) + 1
+      ApplyMacro(nil, false)
+    end
+  end)
+
   btn:HookScript("PostClick", function(_, mouseButton, down)
     if down then return end
     if mouseButton == "MiddleButton" then
@@ -570,16 +707,26 @@ local function CreateSpotterButton()
       Print("No mobs configured. Middle-click with a mob targeted or use /ms add <name>.")
       return
     end
+    if lastTargetSkippedTapped then
+      Print("All visible tracked mobs are already tapped.")
+      return
+    end
     if not UnitExists("target") or UnitIsDead("target") then return end
 
     local rawName = UnitName("target")
     if not IsSecret(rawName) and not IsTrackedName(db.mobs, rawName) then return end
+
+    if db.skipTapped ~= false and IsTapDenied("target") then
+      Print("Target is already tapped (enable enemy nameplates to auto-skip).")
+      return
+    end
 
     flashUntil = GetTime() + 0.6
     PlayAlertSound()
 
     local guid = Plain(UnitGUID("target"))
     if guid then
+      lastTargetedGUID = guid
       spottedGUIDs[guid] = true
     end
     RefreshAllNameplates()
@@ -682,6 +829,38 @@ local function RunSelfTest()
   assert(GetButtonLabelText({}) == "Find Mob (0)", "empty label failed")
   assert(GetButtonLabelText({ "Broken Tooth" }) == "Broken Tooth", "single mob label failed")
   assert(GetButtonLabelText({ "A", "B" }) == "Find Mob (2)", "multi mob label failed")
+
+  local multi = { "Alpha", "Beta" }
+  assert(
+    BuildMacroText(multi, 8, 1) == "/cleartarget\n/targetexact Beta\n/targetexact Alpha\n/tm [@target,exists,nodead] 0\n/tm [@target,exists,nodead] 8",
+    "rotated macro preferred=1 failed"
+  )
+  assert(
+    BuildMacroText(multi, 8, 2) == "/cleartarget\n/targetexact Alpha\n/targetexact Beta\n/tm [@target,exists,nodead] 0\n/tm [@target,exists,nodead] 8",
+    "rotated macro preferred=2 failed"
+  )
+  assert(
+    BuildPlateMacroText(5) == "/click MobSpotterPlateTargetButton LeftButton 0\n/tm [@target,exists,nodead] 0\n/tm [@target,exists,nodead] 5",
+    "plate macro build failed"
+  )
+
+  local plates = {
+    { unit = "nameplate2", guid = "g2", name = "Alpha", dead = false, tapDenied = false },
+    { unit = "nameplate1", guid = "g1", name = "Alpha", dead = false, tapDenied = true },
+    { unit = "nameplate3", guid = "g3", name = "Beta", dead = false, tapDenied = false },
+    { unit = "nameplate4", guid = "g4", name = "Alpha", dead = true, tapDenied = false },
+  }
+  local c1, saw1 = SelectNextMatch(multi, plates, nil, true)
+  assert(saw1 and c1 and c1.guid == "g2", "should skip tapped and pick first untagged")
+  local c2 = SelectNextMatch(multi, plates, c1.guid, true)
+  assert(c2 and c2.guid == "g3", "should cycle to next match")
+  local c3 = SelectNextMatch(multi, plates, c2.guid, true)
+  assert(c3 and c3.guid == "g2", "should wrap around to first untagged")
+  local cAll = SelectNextMatch(multi, plates, nil, false)
+  assert(cAll and cAll.guid == "g1", "should include tapped when skipTapped is false")
+  local tappedOnly = { { unit = "nameplate1", guid = "g1", name = "Alpha", dead = false, tapDenied = true } }
+  local cNone, sawTapped = SelectNextMatch(multi, tappedOnly, nil, true)
+  assert(cNone == nil and sawTapped == true, "should report sawTrackedPlate when all matches are tapped")
 end
 
 local function HandleSlash(msg)
@@ -731,6 +910,17 @@ local function HandleSlash(msg)
     else
       Print("Usage: /ms mark <1-8> (1=Star, 2=Circle, 3=Diamond, 4=Triangle, 5=Moon, 6=Square, 7=Cross, 8=Skull)")
     end
+  elseif cmd == "tapped" or cmd == "skiptapped" then
+    local arg = rest:lower()
+    if arg == "on" then
+      db.skipTapped = true
+    elseif arg == "off" then
+      db.skipTapped = false
+    else
+      db.skipTapped = db.skipTapped == false
+    end
+    UpdateButtonVisual()
+    Print("Skip tapped mobs " .. (db.skipTapped and "enabled" or "disabled"))
   elseif cmd == "sound" then
     local arg = rest:lower()
     if arg == "on" then
@@ -752,7 +942,7 @@ local function HandleSlash(msg)
     PlayAlertSound()
     Print("Self-test passed.")
   else
-    Print("Commands: /ms add [name] | /ms remove [name] | /ms list | /ms clear | /ms mark <1-8> | /ms sound [on|off] | /ms reset | /ms test")
+    Print("Commands: /ms add [name] | /ms remove [name] | /ms list | /ms clear | /ms mark <1-8> | /ms tapped [on|off] | /ms sound [on|off] | /ms reset | /ms test")
   end
 end
 
@@ -770,6 +960,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
     if type(db.mobs) ~= "table" then db.mobs = {} end
     if type(db.markIndex) ~= "number" or db.markIndex < 1 or db.markIndex > 8 then db.markIndex = DEFAULT_MARK end
     if db.soundEnabled == nil then db.soundEnabled = true end
+    if db.skipTapped == nil then db.skipTapped = true end
     if db.locked == nil then db.locked = false end
     if db.buttonShown == nil then db.buttonShown = true end
     if type(db.minimapAngle) ~= "number" then db.minimapAngle = 225 end

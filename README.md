@@ -3,7 +3,7 @@
 Lightweight World of Warcraft Forever addon (`## Interface: 16001`) providing a clickable and keybindable button to target configured mobs via `/targetexact`, play an alert sound, and mark them with a Raid Target or nameplate emblem.
 
 ## Features
-- **Secure targeting & marking button:** Runs `/cleartarget`, `/targetexact`, and `/tm` macro updates safely outside combat lockdown (queued during combat until `PLAYER_REGEN_ENABLED`).
+- **Secure targeting, tap-skipping & cycling:** Out of combat, cycles through matching visible enemy nameplates while skipping mobs already tapped by another player (`UnitIsTapDenied`, enabled by default). Falls back to rotated `/cleartarget` + `/targetexact` when no matching nameplate is visible. Marks targets with `/tm` safely outside combat lockdown.
 - **Keybinding support:** Bind **MobSpotter → Find & Mark Mob** (`CLICK MobSpotterButton:LeftButton`).
 - **Nameplate emblems & alert sound:** Marks tracked mobs on nameplates and plays an alert sound when spotted.
 - **Draggable minimap icon** (supports round and square minimaps) and `MobSpotterDB` persistence.
@@ -15,6 +15,7 @@ Lightweight World of Warcraft Forever addon (`## Interface: 16001`) providing a 
 - `/ms list` — List tracked mobs, mark index, and sound state
 - `/ms clear` — Clear all tracked mobs
 - `/ms mark <1-8>` — Set Raid Target mark (1=Star .. 8=Skull)
+- `/ms tapped [on|off]` — Toggle skipping mobs already tapped by another player (default: on)
 - `/ms sound [on|off]` — Toggle or set the alert sound
 - `/ms reset` — Reset button position
 - `/ms test` — Run built-in self-tests and play alert sound
