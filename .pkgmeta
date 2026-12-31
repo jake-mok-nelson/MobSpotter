@@ -1,0 +1,12 @@
+package-as: MyAddon
+
+ignore:
+  - .github
+  - .gitignore
+  - .luacheckrc
+  - .pkgmeta
+  - AGENTS.md
+  - Makefile
+  - README.md
+  - dist
+  - scripts
