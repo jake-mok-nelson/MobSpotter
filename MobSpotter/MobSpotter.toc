@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: MobSpotter
+## Notes: Clickable/keybound button to target configured mobs via /targetexact, play an alert sound, and mark them with a Raid Target or nameplate emblem.
+## Author: Mokilok
+## Version: 1.0.0
+## IconTexture: Interface\AddOns\MobSpotter\MinimapIcon
+## SavedVariables: MobSpotterDB
+
+MobSpotter.lua

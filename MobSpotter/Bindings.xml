@@ -1,0 +1,4 @@
+<Bindings>
+  <Binding name="CLICK MobSpotterButton:LeftButton" header="MOBSPOTTER" category="MobSpotter">
+  </Binding>
+</Bindings>

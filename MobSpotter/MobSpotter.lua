@@ -1,0 +1,797 @@
+local ADDON_NAME = ...
+
+BINDING_HEADER_MOBSPOTTER = "MobSpotter"
+_G["BINDING_NAME_CLICK MobSpotterButton:LeftButton"] = "Find & Mark Mob"
+
+local DEFAULT_SOUND_ID = 8959 -- SOUNDKIT.RAID_WARNING
+local DEFAULT_MARK = 8 -- Skull
+local MARK_NAMES = { "Star", "Circle", "Diamond", "Triangle", "Moon", "Square", "Cross", "Skull" }
+local LIST_WIDTH = 244
+local ROW_HEIGHT = 24
+local LIST_MAX_VISIBLE = 6
+
+local db
+local holder
+local btn
+local listFrame
+local minimapBtn
+local pendingMacroUpdate = false
+local flashUntil = 0
+local spottedGUIDs = {}
+
+local function IsSecret(v)
+  return issecretvalue ~= nil and issecretvalue(v) or false
+end
+
+local function Plain(v)
+  if IsSecret(v) then return nil end
+  return v
+end
+
+local function NormalizeMobName(raw)
+  if type(raw) ~= "string" then return nil end
+  local trimmed = raw:match("^%s*(.-)%s*$")
+  if trimmed == "" then return nil end
+  return trimmed
+end
+
+local function IsTrackedName(mobs, name)
+  if type(mobs) ~= "table" or type(name) ~= "string" or name == "" then return false end
+  local needle = name:lower()
+  for _, mob in ipairs(mobs) do
+    if type(mob) == "string" and mob:lower() == needle then
+      return true
+    end
+  end
+  return false
+end
+
+local function AddMobToList(mobs, raw)
+  local name = NormalizeMobName(raw)
+  if not name then return false, "empty" end
+  if IsTrackedName(mobs, name) then return false, "exists", name end
+  table.insert(mobs, name)
+  return true, "added", name
+end
+
+local function RemoveMobFromList(mobs, raw)
+  local name = NormalizeMobName(raw)
+  if not name then return false, "empty" end
+  local needle = name:lower()
+  for i, mob in ipairs(mobs) do
+    if type(mob) == "string" and mob:lower() == needle then
+      table.remove(mobs, i)
+      return true, "removed", mob
+    end
+  end
+  return false, "missing", name
+end
+
+local function BuildMacroText(mobs, markIndex)
+  if type(mobs) ~= "table" or #mobs == 0 then return "" end
+  local mark = markIndex or DEFAULT_MARK
+  local lines = { "/cleartarget" }
+  for _, name in ipairs(mobs) do
+    lines[#lines + 1] = "/targetexact " .. name
+  end
+  -- Use Blizzard's native /tm slash command inside the secure macro instead of SetRaidTarget().
+  lines[#lines + 1] = "/tm [@target,exists,nodead] 0"
+  lines[#lines + 1] = "/tm [@target,exists,nodead] " .. mark
+  return table.concat(lines, "\n")
+end
+
+local function Print(msg)
+  DEFAULT_CHAT_FRAME:AddMessage("|cff4fd1c5MobSpotter:|r " .. msg)
+end
+
+local function PlayAlertSound()
+  if db and db.soundEnabled and PlaySound then
+    pcall(PlaySound, DEFAULT_SOUND_ID, "Master")
+  end
+end
+
+local function StyleBackdrop(frame)
+  if not frame.SetBackdrop then return end
+  frame:SetBackdrop({
+    bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+    tile = true,
+    tileSize = 16,
+    edgeSize = 12,
+    insets = { left = 3, right = 3, top = 3, bottom = 3 },
+  })
+  frame:SetBackdropColor(0.08, 0.1, 0.14, 0.92)
+  frame:SetBackdropBorderColor(0.35, 0.75, 0.7, 0.9)
+end
+
+local RefreshListFrame
+
+local function GetButtonLabelText(mobs)
+  local count = type(mobs) == "table" and #mobs or 0
+  if count == 1 then
+    return mobs[1]
+  end
+  return string.format("Find Mob (%d)", count)
+end
+
+local function UpdateButtonVisual()
+  if holder then
+    holder.label:SetText(GetButtonLabelText(db and db.mobs))
+    if pendingMacroUpdate then
+      holder.label:SetTextColor(1, 0.78, 0.3)
+    else
+      holder.label:SetTextColor(1, 0.82, 0)
+    end
+    if SetRaidTargetIconTexture and db then
+      pcall(SetRaidTargetIconTexture, holder.icon, db.markIndex or DEFAULT_MARK)
+    end
+  end
+  if minimapBtn and minimapBtn.icon and db then
+    minimapBtn.icon:SetAlpha(db.buttonShown == false and 0.45 or 1)
+  end
+  if RefreshListFrame and listFrame and listFrame:IsShown() then
+    RefreshListFrame()
+  end
+end
+
+local function ApplyMacro()
+  if not btn then return end
+  if InCombatLockdown() then
+    pendingMacroUpdate = true
+    UpdateButtonVisual()
+    return
+  end
+  pendingMacroUpdate = false
+  -- Scope macro attributes to LeftButton (1) so MiddleButton clicks never clear the target.
+  btn:SetAttribute("type1", "macro")
+  btn:SetAttribute("macrotext1", BuildMacroText(db.mobs, db.markIndex))
+  UpdateButtonVisual()
+end
+
+local RefreshAllNameplates
+
+local function AddCurrentTarget()
+  local targetName = UnitExists("target") and not UnitIsPlayer("target") and Plain(UnitName("target"))
+  if not targetName then
+    return false, "no_target"
+  end
+  local ok, reason, resolved = AddMobToList(db.mobs, targetName)
+  if ok then
+    ApplyMacro()
+    Print("Added: " .. resolved .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+    return true, "added", resolved
+  end
+  return false, reason, resolved
+end
+
+local function SetButtonShown(shown)
+  if not holder then return end
+  if InCombatLockdown() then
+    Print("Cannot show or hide button during combat.")
+    return
+  end
+  db.buttonShown = shown and true or false
+  holder:SetShown(db.buttonShown)
+  UpdateButtonVisual()
+end
+
+local function CreateCheckBox(parent, labelText, onClick)
+  local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+  cb:SetSize(22, 22)
+  cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  cb.label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+  cb.label:SetText(labelText)
+  cb:SetScript("OnClick", function(self)
+    onClick(self:GetChecked() and true or false)
+  end)
+  return cb
+end
+
+local function PositionListFrame()
+  if not listFrame then return end
+  listFrame:ClearAllPoints()
+  if holder and holder:IsShown() then
+    local top = holder:GetTop() or 0
+    local screenTop = UIParent:GetTop() or 768
+    if top > screenTop * 0.55 then
+      listFrame:SetPoint("TOP", holder, "BOTTOM", 0, -6)
+    else
+      listFrame:SetPoint("BOTTOM", holder, "TOP", 0, 6)
+    end
+  elseif minimapBtn then
+    listFrame:SetPoint("TOPRIGHT", minimapBtn, "BOTTOMLEFT", -6, -6)
+  else
+    listFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+  end
+end
+
+RefreshListFrame = function()
+  if not listFrame then return end
+  local mobs = db and db.mobs or {}
+  local count = #mobs
+  local visibleRows = math.max(1, math.min(LIST_MAX_VISIBLE, count))
+  local scrollHeight = visibleRows * ROW_HEIGHT
+  local contentHeight = math.max(1, count) * ROW_HEIGHT
+
+  listFrame.emptyText:SetShown(count == 0)
+  listFrame.clearBtn:SetEnabled(count > 0)
+  listFrame.soundCB:SetChecked(db and db.soundEnabled ~= false)
+  listFrame.lockCB:SetChecked(db and db.locked == true)
+
+  for i, markBtn in ipairs(listFrame.markButtons) do
+    markBtn.selected:SetShown(db and db.markIndex == i)
+  end
+
+  local scrollChild = listFrame.scrollChild
+  for i, mobName in ipairs(mobs) do
+    local row = listFrame.rows[i]
+    if not row then
+      row = CreateFrame("Frame", nil, scrollChild)
+      row:SetSize(LIST_WIDTH - 24, ROW_HEIGHT - 2)
+      row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -(i - 1) * ROW_HEIGHT)
+
+      row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.text:SetPoint("LEFT", row, "LEFT", 0, 0)
+      row.text:SetPoint("RIGHT", row, "RIGHT", -24, 0)
+      row.text:SetJustifyH("LEFT")
+      row.text:SetWordWrap(false)
+
+      row.del = CreateFrame("Button", nil, row, "UIPanelCloseButton")
+      row.del:SetSize(20, 20)
+      row.del:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+      row.del:SetScript("OnClick", function(self)
+        local ok, _, removed = RemoveMobFromList(db.mobs, self.mobName)
+        if ok then
+          ApplyMacro()
+          Print("Removed: " .. removed .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+        end
+      end)
+      listFrame.rows[i] = row
+    end
+    row.text:SetText(mobName)
+    row.del.mobName = mobName
+    row:Show()
+  end
+
+  for i = count + 1, #listFrame.rows do
+    listFrame.rows[i]:Hide()
+  end
+
+  listFrame.scrollFrame:SetHeight(scrollHeight)
+  scrollChild:SetHeight(contentHeight)
+  listFrame.contentHeight = contentHeight
+  local maxScroll = math.max(0, contentHeight - scrollHeight)
+  local curScroll = listFrame.scrollFrame:GetVerticalScroll() or 0
+  if curScroll > maxScroll then
+    listFrame.scrollFrame:SetVerticalScroll(maxScroll)
+  end
+
+  listFrame.scrollHint:SetShown(count > LIST_MAX_VISIBLE)
+  listFrame:SetHeight(124 + scrollHeight)
+end
+
+local function ToggleListFrame()
+  if not listFrame then
+    local bgTemplate = BackdropTemplateMixin and "BackdropTemplate" or nil
+    listFrame = CreateFrame("Frame", "MobSpotterListFrame", UIParent, bgTemplate)
+    listFrame:SetWidth(LIST_WIDTH)
+    listFrame:SetFrameStrata("DIALOG")
+    listFrame:SetClampedToScreen(true)
+    StyleBackdrop(listFrame)
+    table.insert(UISpecialFrames, "MobSpotterListFrame")
+
+    local title = listFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    title:SetPoint("TOPLEFT", listFrame, "TOPLEFT", 10, -9)
+    title:SetText("Tracked Mobs")
+    title:SetTextColor(0.31, 0.82, 0.77)
+
+    local scrollHint = listFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    scrollHint:SetPoint("LEFT", title, "RIGHT", 6, 0)
+    scrollHint:SetText("(scroll)")
+    scrollHint:Hide()
+    listFrame.scrollHint = scrollHint
+
+    local close = CreateFrame("Button", nil, listFrame, "UIPanelCloseButton")
+    close:SetSize(22, 22)
+    close:SetPoint("TOPRIGHT", listFrame, "TOPRIGHT", -3, -3)
+
+    local scrollFrame = CreateFrame("ScrollFrame", nil, listFrame)
+    scrollFrame:SetPoint("TOPLEFT", listFrame, "TOPLEFT", 10, -28)
+    scrollFrame:SetPoint("RIGHT", listFrame, "RIGHT", -10, 0)
+    scrollFrame:SetHeight(ROW_HEIGHT)
+    scrollFrame:EnableMouseWheel(true)
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(LIST_WIDTH - 20, ROW_HEIGHT)
+    scrollFrame:SetScrollChild(scrollChild)
+
+    scrollFrame:SetScript("OnMouseWheel", function(self, delta)
+      local cur = self:GetVerticalScroll() or 0
+      local maxScroll = math.max(0, (listFrame.contentHeight or 0) - self:GetHeight())
+      local nextScroll = math.max(0, math.min(maxScroll, cur - delta * ROW_HEIGHT))
+      self:SetVerticalScroll(nextScroll)
+    end)
+
+    listFrame.scrollFrame = scrollFrame
+    listFrame.scrollChild = scrollChild
+
+    local emptyText = scrollFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    emptyText:SetPoint("TOPLEFT", scrollFrame, "TOPLEFT", 0, -4)
+    emptyText:SetText("No mobs added yet.")
+    listFrame.emptyText = emptyText
+
+    local addBtn = CreateFrame("Button", nil, listFrame, "UIPanelButtonTemplate")
+    addBtn:SetSize(76, 20)
+    addBtn:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10, 62)
+    addBtn:SetText("+ Target")
+    addBtn:SetScript("OnClick", function()
+      local ok, reason, resolved = AddCurrentTarget()
+      if not ok then
+        if reason == "exists" then
+          Print("Already tracking: " .. resolved)
+        else
+          Print("Target a non-player mob first.")
+        end
+      end
+    end)
+
+    local clearBtn = CreateFrame("Button", nil, listFrame, "UIPanelButtonTemplate")
+    clearBtn:SetSize(60, 20)
+    clearBtn:SetPoint("LEFT", addBtn, "RIGHT", 6, 0)
+    clearBtn:SetText("Clear")
+    clearBtn:SetScript("OnClick", function()
+      wipe(db.mobs)
+      ApplyMacro()
+      Print("Cleared tracked mobs." .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+    end)
+    listFrame.clearBtn = clearBtn
+
+    listFrame.markButtons = {}
+    for i = 1, 8 do
+      local mb = CreateFrame("Button", nil, listFrame)
+      mb:SetSize(22, 22)
+      mb:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10 + (i - 1) * 29, 34)
+      mb.selected = mb:CreateTexture(nil, "BACKGROUND")
+      mb.selected:SetAllPoints()
+      mb.selected:SetColorTexture(0.31, 0.82, 0.77, 0.4)
+      mb.selected:Hide()
+      mb.icon = mb:CreateTexture(nil, "ARTWORK")
+      mb.icon:SetPoint("TOPLEFT", 3, -3)
+      mb.icon:SetPoint("BOTTOMRIGHT", -3, 3)
+      if SetRaidTargetIconTexture then
+        pcall(SetRaidTargetIconTexture, mb.icon, i)
+      end
+      mb:SetScript("OnClick", function()
+        db.markIndex = i
+        ApplyMacro()
+        if RefreshAllNameplates then RefreshAllNameplates() end
+      end)
+      listFrame.markButtons[i] = mb
+    end
+
+    local soundCB = CreateCheckBox(listFrame, "Sound", function(checked)
+      db.soundEnabled = checked
+    end)
+    soundCB:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 8, 8)
+    listFrame.soundCB = soundCB
+
+    local lockCB = CreateCheckBox(listFrame, "Lock button", function(checked)
+      db.locked = checked
+    end)
+    lockCB:SetPoint("LEFT", soundCB.label, "RIGHT", 14, 0)
+    listFrame.lockCB = lockCB
+
+    listFrame.rows = {}
+    listFrame:Hide()
+  end
+
+  if listFrame:IsShown() then
+    listFrame:Hide()
+  else
+    PositionListFrame()
+    RefreshListFrame()
+    listFrame:Show()
+  end
+end
+
+local function GetPlateUnit(plate)
+  if not plate then return nil end
+  return plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit)
+end
+
+local function HasRaidMark(unit)
+  local idx = GetRaidTargetIndex(unit)
+  return IsSecret(idx) or idx ~= nil
+end
+
+local function EnsurePlateIcon(plate)
+  if plate.mobSpotterIcon then return plate.mobSpotterIcon end
+  local f = CreateFrame("Frame", nil, plate)
+  f:SetSize(26, 26)
+  f:SetPoint("BOTTOM", plate, "TOP", 0, 4)
+  f:SetFrameLevel(plate:GetFrameLevel() + 10)
+  local bg = f:CreateTexture(nil, "BACKGROUND")
+  bg:SetPoint("TOPLEFT", -2, 2)
+  bg:SetPoint("BOTTOMRIGHT", 2, -2)
+  bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+  bg:SetVertexColor(0, 0, 0, 0.7)
+  local tex = f:CreateTexture(nil, "OVERLAY")
+  tex:SetAllPoints(f)
+  f.tex = tex
+  f:Hide()
+  plate.mobSpotterIcon = f
+  return f
+end
+
+local function RefreshPlate(plate, unit)
+  if not plate then return end
+  unit = unit or GetPlateUnit(plate)
+  local show = false
+  if unit and UnitExists(unit) and not UnitIsDead(unit) then
+    local guid = Plain(UnitGUID(unit))
+    if guid and spottedGUIDs[guid] and not HasRaidMark(unit) then
+      show = true
+    end
+  end
+  if show then
+    local f = EnsurePlateIcon(plate)
+    if SetRaidTargetIconTexture then
+      pcall(SetRaidTargetIconTexture, f.tex, db.markIndex or DEFAULT_MARK)
+    end
+    f:Show()
+  elseif plate.mobSpotterIcon then
+    plate.mobSpotterIcon:Hide()
+  end
+end
+
+RefreshAllNameplates = function()
+  if not (C_NamePlate and C_NamePlate.GetNamePlates) then return end
+  for _, plate in ipairs(C_NamePlate.GetNamePlates(false) or {}) do
+    RefreshPlate(plate, nil)
+  end
+end
+
+local function SavePosition(frame)
+  local point, _, relPoint, x, y = frame:GetPoint(1)
+  if point then
+    db.point = { point, relPoint, x, y }
+  end
+end
+
+local function RestorePosition(frame)
+  frame:ClearAllPoints()
+  if type(db.point) == "table" and db.point[1] then
+    frame:SetPoint(db.point[1], UIParent, db.point[2] or "CENTER", db.point[3] or 0, db.point[4] or 0)
+  else
+    frame:SetPoint("CENTER", UIParent, "CENTER", 0, -160)
+  end
+end
+
+local function CreateSpotterButton()
+  local bgTemplate = BackdropTemplateMixin and "BackdropTemplate" or nil
+  holder = CreateFrame("Frame", "MobSpotterFrame", UIParent, bgTemplate)
+  holder:SetSize(136, 30)
+  holder:SetMovable(true)
+  holder:SetClampedToScreen(true)
+
+  StyleBackdrop(holder)
+
+  local icon = holder:CreateTexture(nil, "ARTWORK")
+  icon:SetSize(18, 18)
+  icon:SetPoint("LEFT", holder, "LEFT", 7, 0)
+  holder.icon = icon
+
+  local label = holder:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  label:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+  label:SetPoint("RIGHT", holder, "RIGHT", -6, 0)
+  label:SetJustifyH("LEFT")
+  label:SetWordWrap(false)
+  holder.label = label
+
+  holder:SetScript("OnUpdate", function(self)
+    if flashUntil > 0 and self.SetBackdropBorderColor then
+      if GetTime() < flashUntil then
+        self:SetBackdropBorderColor(0.35, 1.0, 0.55, 1)
+      else
+        flashUntil = 0
+        self:SetBackdropBorderColor(0.35, 0.75, 0.7, 0.9)
+      end
+    end
+  end)
+
+  -- Keep SecureActionButtonTemplate pure without BackdropTemplate or SetMovable to avoid UI taint.
+  btn = CreateFrame("Button", "MobSpotterButton", holder, "SecureActionButtonTemplate")
+  btn:SetAllPoints(holder)
+  btn:SetAttribute("useOnKeyDown", false)
+  btn:RegisterForClicks("LeftButtonUp", "LeftButtonDown", "MiddleButtonUp")
+  btn:RegisterForDrag("RightButton")
+
+  local hl = btn:CreateTexture(nil, "HIGHLIGHT")
+  hl:SetAllPoints()
+  hl:SetColorTexture(0.35, 0.75, 0.7, 0.15)
+
+  btn:HookScript("OnMouseDown", function(_, mouseButton)
+    if mouseButton == "LeftButton" or mouseButton == "MiddleButton" then
+      icon:SetPoint("LEFT", holder, "LEFT", 8, -1)
+    end
+  end)
+  btn:HookScript("OnMouseUp", function()
+    icon:SetPoint("LEFT", holder, "LEFT", 7, 0)
+  end)
+
+  btn:HookScript("OnDragStart", function()
+    if not db.locked and not InCombatLockdown() then holder:StartMoving() end
+  end)
+  btn:HookScript("OnDragStop", function()
+    holder:StopMovingOrSizing()
+    SavePosition(holder)
+  end)
+
+  btn:HookScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("MobSpotter", 0.31, 0.82, 0.77)
+    GameTooltip:AddLine("Left-Click: Find & mark tracked mob", 1, 1, 1)
+    GameTooltip:AddLine("Middle-Click: Add target / Tracked list", 1, 1, 1)
+    GameTooltip:AddLine(db.locked and "Right-Drag: Move button (Locked)" or "Right-Drag: Move button", 0.8, 0.8, 0.8)
+    GameTooltip:AddLine(" ", 1, 1, 1)
+    local count = #db.mobs
+    if count == 0 then
+      GameTooltip:AddLine("Tracking: (none)", 0.65, 0.65, 0.65)
+    else
+      local preview = {}
+      for i = 1, math.min(5, count) do
+        preview[i] = db.mobs[i]
+      end
+      local suffix = count > 5 and string.format(" (+%d more)", count - 5) or ""
+      GameTooltip:AddLine("Tracking: " .. table.concat(preview, ", ") .. suffix, 0.9, 0.9, 0.9, true)
+    end
+    local markName = MARK_NAMES[db.markIndex] or tostring(db.markIndex)
+    GameTooltip:AddLine(string.format("Mark: %s | Sound: %s", markName, db.soundEnabled and "On" or "Off"), 0.8, 0.8, 0.8)
+    if pendingMacroUpdate then
+      GameTooltip:AddLine("Macro update queued until combat ends", 1, 0.78, 0.3)
+    end
+    GameTooltip:Show()
+  end)
+  btn:HookScript("OnLeave", function()
+    GameTooltip:Hide()
+  end)
+
+  btn:HookScript("PostClick", function(_, mouseButton, down)
+    if down then return end
+    if mouseButton == "MiddleButton" then
+      local ok, reason = AddCurrentTarget()
+      if not ok and reason ~= "added" then
+        ToggleListFrame()
+      end
+      return
+    end
+    if mouseButton ~= "LeftButton" then return end
+    if #db.mobs == 0 then
+      Print("No mobs configured. Middle-click with a mob targeted or use /ms add <name>.")
+      return
+    end
+    if not UnitExists("target") or UnitIsDead("target") then return end
+
+    local rawName = UnitName("target")
+    if not IsSecret(rawName) and not IsTrackedName(db.mobs, rawName) then return end
+
+    flashUntil = GetTime() + 0.6
+    PlayAlertSound()
+
+    local guid = Plain(UnitGUID("target"))
+    if guid then
+      spottedGUIDs[guid] = true
+    end
+    RefreshAllNameplates()
+  end)
+
+  RestorePosition(holder)
+  holder:SetShown(db.buttonShown ~= false)
+  ApplyMacro()
+end
+
+local function UpdateMinimapPosition()
+  if not minimapBtn or not Minimap then return end
+  local rad = math.rad(db.minimapAngle or 225)
+  local x, y = math.cos(rad), math.sin(rad)
+  if GetMinimapShape and GetMinimapShape() == "SQUARE" then
+    local m = math.max(math.abs(x), math.abs(y))
+    x, y = x / m, y / m
+  end
+  minimapBtn:ClearAllPoints()
+  minimapBtn:SetPoint("CENTER", Minimap, "CENTER", x * (Minimap:GetWidth() / 2 + 5), y * (Minimap:GetHeight() / 2 + 5))
+end
+
+local function CreateMinimapButton()
+  if not Minimap or minimapBtn then return end
+  minimapBtn = CreateFrame("Button", "MobSpotterMinimapButton", Minimap)
+  minimapBtn:SetSize(31, 31)
+  minimapBtn:SetFrameStrata("MEDIUM")
+  minimapBtn:SetFrameLevel(8)
+  minimapBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  minimapBtn:RegisterForDrag("LeftButton")
+  minimapBtn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+
+  local bg = minimapBtn:CreateTexture(nil, "BACKGROUND")
+  bg:SetSize(20, 20)
+  bg:SetPoint("TOPLEFT", 7, -5)
+  bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+
+  local icon = minimapBtn:CreateTexture(nil, "ARTWORK")
+  icon:SetSize(20, 20)
+  icon:SetPoint("TOPLEFT", 6, -5)
+  icon:SetTexture("Interface\\AddOns\\MobSpotter\\MinimapIcon")
+  minimapBtn.icon = icon
+
+  local border = minimapBtn:CreateTexture(nil, "OVERLAY")
+  border:SetSize(53, 53)
+  border:SetPoint("TOPLEFT")
+  border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+
+  minimapBtn:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", function()
+      local mx, my = Minimap:GetCenter()
+      local scale = Minimap:GetEffectiveScale()
+      local cx, cy = GetCursorPosition()
+      db.minimapAngle = math.floor(math.deg(math.atan2(cy / scale - my, cx / scale - mx)) + 0.5) % 360
+      UpdateMinimapPosition()
+    end)
+  end)
+  minimapBtn:SetScript("OnDragStop", function(self)
+    self:SetScript("OnUpdate", nil)
+  end)
+  minimapBtn:SetScript("OnClick", function(_, mouseButton)
+    if mouseButton == "RightButton" then
+      ToggleListFrame()
+    else
+      SetButtonShown(db.buttonShown == false)
+    end
+  end)
+  minimapBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:AddLine("MobSpotter", 0.31, 0.82, 0.77)
+    GameTooltip:AddLine(db.buttonShown == false and "Left-Click: Show button" or "Left-Click: Hide button", 1, 1, 1)
+    GameTooltip:AddLine("Right-Click: Tracked Mobs", 1, 1, 1)
+    GameTooltip:AddLine("Drag: Move minimap icon", 0.8, 0.8, 0.8)
+    GameTooltip:Show()
+  end)
+  minimapBtn:SetScript("OnLeave", function()
+    GameTooltip:Hide()
+  end)
+
+  UpdateMinimapPosition()
+  UpdateButtonVisual()
+end
+
+local function RunSelfTest()
+  assert(NormalizeMobName("  Broken Tooth  ") == "Broken Tooth", "trim failed")
+  assert(NormalizeMobName("   ") == nil, "blank should return nil")
+
+  local list = {}
+  local ok1 = AddMobToList(list, "Broken Tooth")
+  local ok2, reason2 = AddMobToList(list, "broken tooth")
+  assert(ok1 and not ok2 and reason2 == "exists", "duplicate check failed")
+  assert(IsTrackedName(list, "BROKEN TOOTH"), "case-insensitive match failed")
+  assert(
+    BuildMacroText(list, 8) == "/cleartarget\n/targetexact Broken Tooth\n/tm [@target,exists,nodead] 0\n/tm [@target,exists,nodead] 8",
+    "macro build failed"
+  )
+
+  local ok3 = RemoveMobFromList(list, "broken tooth")
+  assert(ok3 and #list == 0 and BuildMacroText(list, 8) == "", "remove/empty macro failed")
+  assert(GetButtonLabelText({}) == "Find Mob (0)", "empty label failed")
+  assert(GetButtonLabelText({ "Broken Tooth" }) == "Broken Tooth", "single mob label failed")
+  assert(GetButtonLabelText({ "A", "B" }) == "Find Mob (2)", "multi mob label failed")
+end
+
+local function HandleSlash(msg)
+  local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
+  cmd = cmd:lower()
+
+  if cmd == "add" then
+    local name = NormalizeMobName(rest) or (UnitExists("target") and Plain(UnitName("target")))
+    local ok, reason, resolved = AddMobToList(db.mobs, name)
+    if ok then
+      ApplyMacro()
+      Print("Added: " .. resolved .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+    elseif reason == "exists" then
+      Print("Already tracking: " .. resolved)
+    else
+      Print("Usage: /ms add <Mob Name> (or target a mob and type /ms add)")
+    end
+  elseif cmd == "remove" or cmd == "del" then
+    local name = NormalizeMobName(rest) or (UnitExists("target") and Plain(UnitName("target")))
+    local ok, reason, resolved = RemoveMobFromList(db.mobs, name)
+    if ok then
+      ApplyMacro()
+      Print("Removed: " .. resolved .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+    elseif reason == "missing" then
+      Print("Not in list: " .. resolved)
+    else
+      Print("Usage: /ms remove <Mob Name> (or target a mob and type /ms remove)")
+    end
+  elseif cmd == "list" then
+    if #db.mobs == 0 then
+      Print("Tracked mobs: (none)")
+    else
+      Print("Tracked mobs: " .. table.concat(db.mobs, ", "))
+    end
+    Print(string.format("Mark: %d | Sound: %s", db.markIndex, db.soundEnabled and "on" or "off"))
+  elseif cmd == "clear" then
+    wipe(db.mobs)
+    ApplyMacro()
+    Print("Cleared tracked mobs.")
+  elseif cmd == "mark" then
+    local idx = tonumber(rest)
+    if idx and idx >= 1 and idx <= 8 and idx == math.floor(idx) then
+      db.markIndex = idx
+      ApplyMacro()
+      RefreshAllNameplates()
+      Print("Raid mark set to " .. idx .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+    else
+      Print("Usage: /ms mark <1-8> (1=Star, 2=Circle, 3=Diamond, 4=Triangle, 5=Moon, 6=Square, 7=Cross, 8=Skull)")
+    end
+  elseif cmd == "sound" then
+    local arg = rest:lower()
+    if arg == "on" then
+      db.soundEnabled = true
+    elseif arg == "off" then
+      db.soundEnabled = false
+    else
+      db.soundEnabled = not db.soundEnabled
+    end
+    UpdateButtonVisual()
+    Print("Sound " .. (db.soundEnabled and "enabled" or "disabled"))
+  elseif cmd == "reset" then
+    db.point = nil
+    if holder then RestorePosition(holder) end
+    if not InCombatLockdown() then SetButtonShown(true) end
+    Print("Button position reset.")
+  elseif cmd == "test" then
+    RunSelfTest()
+    PlayAlertSound()
+    Print("Self-test passed.")
+  else
+    Print("Commands: /ms add [name] | /ms remove [name] | /ms list | /ms clear | /ms mark <1-8> | /ms sound [on|off] | /ms reset | /ms test")
+  end
+end
+
+local events = CreateFrame("Frame")
+events:RegisterEvent("ADDON_LOADED")
+events:RegisterEvent("PLAYER_REGEN_ENABLED")
+events:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+events:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
+events:RegisterEvent("RAID_TARGET_UPDATE")
+
+events:SetScript("OnEvent", function(_, event, arg1)
+  if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
+    MobSpotterDB = MobSpotterDB or {}
+    db = MobSpotterDB
+    if type(db.mobs) ~= "table" then db.mobs = {} end
+    if type(db.markIndex) ~= "number" or db.markIndex < 1 or db.markIndex > 8 then db.markIndex = DEFAULT_MARK end
+    if db.soundEnabled == nil then db.soundEnabled = true end
+    if db.locked == nil then db.locked = false end
+    if db.buttonShown == nil then db.buttonShown = true end
+    if type(db.minimapAngle) ~= "number" then db.minimapAngle = 225 end
+
+    CreateSpotterButton()
+    CreateMinimapButton()
+    SLASH_MOBSPOTTER1 = "/ms"
+    SLASH_MOBSPOTTER2 = "/mobspotter"
+    SlashCmdList.MOBSPOTTER = HandleSlash
+    events:UnregisterEvent("ADDON_LOADED")
+  elseif event == "PLAYER_REGEN_ENABLED" then
+    if pendingMacroUpdate then ApplyMacro() end
+  elseif event == "NAME_PLATE_UNIT_ADDED" then
+    if C_NamePlate and C_NamePlate.GetNamePlateForUnit then
+      RefreshPlate(C_NamePlate.GetNamePlateForUnit(arg1), arg1)
+    end
+  elseif event == "NAME_PLATE_UNIT_REMOVED" then
+    if C_NamePlate and C_NamePlate.GetNamePlateForUnit then
+      local plate = C_NamePlate.GetNamePlateForUnit(arg1)
+      if plate and plate.mobSpotterIcon then plate.mobSpotterIcon:Hide() end
+    end
+  elseif event == "RAID_TARGET_UPDATE" then
+    RefreshAllNameplates()
+  end
+end)
