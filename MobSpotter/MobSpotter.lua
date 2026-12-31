@@ -6,7 +6,7 @@ _G["BINDING_NAME_CLICK MobSpotterButton:LeftButton"] = "Find & Mark Mob"
 local DEFAULT_SOUND_ID = 8959 -- SOUNDKIT.RAID_WARNING
 local DEFAULT_MARK = 8 -- Skull
 local MARK_NAMES = { "Star", "Circle", "Diamond", "Triangle", "Moon", "Square", "Cross", "Skull" }
-local LIST_WIDTH = 244
+local LIST_WIDTH = 268
 local ROW_HEIGHT = 24
 local LIST_MAX_VISIBLE = 6
 
@@ -39,12 +39,19 @@ local function NormalizeMobName(raw)
   return trimmed
 end
 
-local function IsTrackedName(mobs, name)
+local function IsPartialMatch(partialMatches, name)
+  return type(partialMatches) == "table" and type(name) == "string" and partialMatches[name:lower()] == true
+end
+
+local function IsTrackedName(mobs, name, partialMatches)
   if type(mobs) ~= "table" or type(name) ~= "string" or name == "" then return false end
   local needle = name:lower()
   for _, mob in ipairs(mobs) do
-    if type(mob) == "string" and mob:lower() == needle then
-      return true
+    if type(mob) == "string" and mob ~= "" then
+      local mobLower = mob:lower()
+      if mobLower == needle or (IsPartialMatch(partialMatches, mob) and needle:find(mobLower, 1, true) ~= nil) then
+        return true
+      end
     end
   end
   return false
@@ -58,13 +65,14 @@ local function AddMobToList(mobs, raw)
   return true, "added", name
 end
 
-local function RemoveMobFromList(mobs, raw)
+local function RemoveMobFromList(mobs, raw, partialMatches)
   local name = NormalizeMobName(raw)
   if not name then return false, "empty" end
   local needle = name:lower()
   for i, mob in ipairs(mobs) do
     if type(mob) == "string" and mob:lower() == needle then
       table.remove(mobs, i)
+      if type(partialMatches) == "table" then partialMatches[needle] = nil end
       return true, "removed", mob
     end
   end
@@ -94,15 +102,17 @@ local function BuildMarkLines(markIndex)
   }
 end
 
-local function BuildMacroText(mobs, markIndex, preferredIndex)
+local function BuildMacroText(mobs, markIndex, preferredIndex, partialMatches)
   if type(mobs) ~= "table" or #mobs == 0 then return "" end
   local count = #mobs
   local lines = { "/cleartarget" }
-  -- Rotate so preferredIndex runs last, since the last matching /targetexact line wins.
+  -- Rotate so preferredIndex runs last, since the last matching target line wins.
   local startIdx = (preferredIndex and preferredIndex >= 1 and preferredIndex <= count) and ((preferredIndex % count) + 1) or 1
   for offset = 0, count - 1 do
     local idx = ((startIdx - 1 + offset) % count) + 1
-    lines[#lines + 1] = "/targetexact " .. mobs[idx]
+    local mob = mobs[idx]
+    local cmd = IsPartialMatch(partialMatches, mob) and "/target " or "/targetexact "
+    lines[#lines + 1] = cmd .. mob
   end
   for _, line in ipairs(BuildMarkLines(markIndex)) do
     lines[#lines + 1] = line
@@ -118,14 +128,14 @@ local function BuildPlateMacroText(markIndex)
   return table.concat(lines, "\n")
 end
 
-local function SelectNextMatch(mobs, candidates, lastGUID, skipTapped)
+local function SelectNextMatch(mobs, candidates, lastGUID, skipTapped, partialMatches)
   local eligible = {}
   local sawTrackedPlate = false
   if type(mobs) ~= "table" or #mobs == 0 or type(candidates) ~= "table" then
     return nil, false
   end
   for _, c in ipairs(candidates) do
-    if c.unit and not c.dead and IsTrackedName(mobs, c.name) then
+    if c.unit and not c.dead and IsTrackedName(mobs, c.name, partialMatches) then
       sawTrackedPlate = true
       if not (skipTapped and c.tapDenied) then
         eligible[#eligible + 1] = c
@@ -221,7 +231,7 @@ local function ApplyMacro(targetPlateUnit, skipAllTapped)
   elseif skipAllTapped then
     btn:SetAttribute("macrotext1", "")
   else
-    btn:SetAttribute("macrotext1", BuildMacroText(db.mobs, db.markIndex, fallbackCycleIndex > 0 and fallbackCycleIndex or nil))
+    btn:SetAttribute("macrotext1", BuildMacroText(db.mobs, db.markIndex, fallbackCycleIndex > 0 and fallbackCycleIndex or nil, db.partialMatches))
   end
   UpdateButtonVisual()
 end
@@ -319,16 +329,62 @@ RefreshListFrame = function()
       row.del:SetSize(20, 20)
       row.del:SetPoint("RIGHT", row, "RIGHT", 0, 0)
       row.del:SetScript("OnClick", function(self)
-        local ok, _, removed = RemoveMobFromList(db.mobs, self.mobName)
+        local ok, _, removed = RemoveMobFromList(db.mobs, self.mobName, db.partialMatches)
         if ok then
           ApplyMacro()
+          RefreshAllNameplates()
           Print("Removed: " .. removed .. (InCombatLockdown() and " (queued until combat ends)" or ""))
         end
       end)
+
+      row.partialBtn = CreateFrame("Button", nil, row)
+      row.partialBtn:SetSize(46, 18)
+      row.partialBtn:SetPoint("RIGHT", row.del, "LEFT", -2, 0)
+      row.partialBtn.bg = row.partialBtn:CreateTexture(nil, "BACKGROUND")
+      row.partialBtn.bg:SetAllPoints()
+      local pHl = row.partialBtn:CreateTexture(nil, "HIGHLIGHT")
+      pHl:SetAllPoints()
+      pHl:SetColorTexture(1, 1, 1, 0.15)
+      row.partialBtn.label = row.partialBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.partialBtn.label:SetAllPoints()
+      row.partialBtn:SetScript("OnClick", function(self)
+        local key = self.mobName:lower()
+        if db.partialMatches[key] then
+          db.partialMatches[key] = nil
+        else
+          db.partialMatches[key] = true
+        end
+        ApplyMacro()
+        RefreshAllNameplates()
+      end)
+      row.partialBtn:SetScript("OnEnter", function(self)
+        local isPartial = IsPartialMatch(db and db.partialMatches, self.mobName)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(isPartial and "Partial match: On" or "Exact match: On")
+        GameTooltip:AddLine("Partial: substring match on nameplates; prefix /target fallback.", 0.85, 0.85, 0.85, true)
+        GameTooltip:Show()
+      end)
+      row.partialBtn:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+      end)
+
+      row.text:ClearAllPoints()
+      row.text:SetPoint("LEFT", row, "LEFT", 0, 0)
+      row.text:SetPoint("RIGHT", row.partialBtn, "LEFT", -4, 0)
       listFrame.rows[i] = row
     end
+    local isPartial = IsPartialMatch(db and db.partialMatches, mobName)
     row.text:SetText(mobName)
     row.del.mobName = mobName
+    row.partialBtn.mobName = mobName
+    row.partialBtn.label:SetText(isPartial and "Partial" or "Exact")
+    if isPartial then
+      row.partialBtn.bg:SetColorTexture(0.31, 0.82, 0.77, 0.35)
+      row.partialBtn.label:SetTextColor(0.85, 1, 0.98)
+    else
+      row.partialBtn.bg:SetColorTexture(0.2, 0.22, 0.26, 0.6)
+      row.partialBtn.label:SetTextColor(0.7, 0.7, 0.7)
+    end
     row:Show()
   end
 
@@ -346,7 +402,7 @@ RefreshListFrame = function()
   end
 
   listFrame.scrollHint:SetShown(count > LIST_MAX_VISIBLE)
-  listFrame:SetHeight(146 + scrollHeight)
+  listFrame:SetHeight(170 + scrollHeight)
 end
 
 local function ToggleListFrame()
@@ -399,6 +455,37 @@ local function ToggleListFrame()
     emptyText:SetText("No mobs added yet.")
     listFrame.emptyText = emptyText
 
+    local nameBox = CreateFrame("EditBox", nil, listFrame, "InputBoxTemplate")
+    nameBox:SetHeight(20)
+    nameBox:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 15, 110)
+    nameBox:SetPoint("RIGHT", listFrame, "RIGHT", -56, 0)
+    nameBox:SetAutoFocus(false)
+
+    local function SubmitMobName()
+      local ok, reason, resolved = AddMobToList(db.mobs, nameBox:GetText())
+      if ok then
+        nameBox:SetText("")
+        ApplyMacro()
+        Print("Added: " .. resolved .. (InCombatLockdown() and " (queued until combat ends)" or ""))
+      elseif reason == "exists" then
+        Print("Already tracking: " .. resolved)
+      else
+        Print("Enter a mob name first.")
+      end
+      nameBox:ClearFocus()
+    end
+
+    nameBox:SetScript("OnEnterPressed", SubmitMobName)
+    nameBox:SetScript("OnEscapePressed", function(self)
+      self:ClearFocus()
+    end)
+
+    local addNameBtn = CreateFrame("Button", nil, listFrame, "UIPanelButtonTemplate")
+    addNameBtn:SetSize(42, 20)
+    addNameBtn:SetPoint("BOTTOMRIGHT", listFrame, "BOTTOMRIGHT", -10, 110)
+    addNameBtn:SetText("Add")
+    addNameBtn:SetScript("OnClick", SubmitMobName)
+
     local addBtn = CreateFrame("Button", nil, listFrame, "UIPanelButtonTemplate")
     addBtn:SetSize(76, 20)
     addBtn:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10, 84)
@@ -420,6 +507,7 @@ local function ToggleListFrame()
     clearBtn:SetText("Clear")
     clearBtn:SetScript("OnClick", function()
       wipe(db.mobs)
+      wipe(db.partialMatches)
       lastTargetedGUID = nil
       fallbackCycleIndex = 0
       ApplyMacro()
@@ -431,7 +519,7 @@ local function ToggleListFrame()
     for i = 1, 8 do
       local mb = CreateFrame("Button", nil, listFrame)
       mb:SetSize(22, 22)
-      mb:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10 + (i - 1) * 29, 56)
+      mb:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", 10 + (i - 1) * 32, 56)
       mb.selected = mb:CreateTexture(nil, "BACKGROUND")
       mb.selected:SetAllPoints()
       mb.selected:SetColorTexture(0.31, 0.82, 0.77, 0.45)
@@ -680,7 +768,7 @@ local function CreateSpotterButton()
     lastTargetSkippedTapped = false
     if InCombatLockdown() or #db.mobs == 0 then return end
     local skipTapped = db.skipTapped ~= false
-    local chosen, sawTrackedPlate = SelectNextMatch(db.mobs, CollectNameplateCandidates(), lastTargetedGUID, skipTapped)
+    local chosen, sawTrackedPlate = SelectNextMatch(db.mobs, CollectNameplateCandidates(), lastTargetedGUID, skipTapped, db.partialMatches)
     if chosen then
       lastTargetedGUID = chosen.guid
       ApplyMacro(chosen.unit, false)
@@ -714,7 +802,7 @@ local function CreateSpotterButton()
     if not UnitExists("target") or UnitIsDead("target") then return end
 
     local rawName = UnitName("target")
-    if not IsSecret(rawName) and not IsTrackedName(db.mobs, rawName) then return end
+    if not IsSecret(rawName) and not IsTrackedName(db.mobs, rawName, db.partialMatches) then return end
 
     if db.skipTapped ~= false and IsTapDenied("target") then
       Print("Target is already tapped (enable enemy nameplates to auto-skip).")
@@ -861,6 +949,17 @@ local function RunSelfTest()
   local tappedOnly = { { unit = "nameplate1", guid = "g1", name = "Alpha", dead = false, tapDenied = true } }
   local cNone, sawTapped = SelectNextMatch(multi, tappedOnly, nil, true)
   assert(cNone == nil and sawTapped == true, "should report sawTrackedPlate when all matches are tapped")
+
+  local partial = { beta = true }
+  assert(not IsTrackedName(multi, "Elder Alpha Wolf", partial), "exact mob should not partial-match")
+  assert(IsTrackedName(multi, "Elder Beta Wolf", partial), "partial mob should match substring")
+  assert(
+    BuildMacroText(multi, 8, nil, partial) == "/cleartarget\n/targetexact Alpha\n/target Beta\n/tm [@target,exists,nodead] 0\n/tm [@target,exists,nodead] 8",
+    "partial macro should emit /target"
+  )
+  local cPart = SelectNextMatch(multi, { { unit = "nameplate5", guid = "g5", name = "Young Beta", dead = false, tapDenied = false } }, nil, true, partial)
+  assert(cPart and cPart.guid == "g5", "partial should match nameplate substring")
+  assert(RemoveMobFromList(multi, "beta", partial) and not IsPartialMatch(partial, "Beta"), "remove should clear partial flag")
 end
 
 local function HandleSlash(msg)
@@ -880,7 +979,7 @@ local function HandleSlash(msg)
     end
   elseif cmd == "remove" or cmd == "del" then
     local name = NormalizeMobName(rest) or (UnitExists("target") and Plain(UnitName("target")))
-    local ok, reason, resolved = RemoveMobFromList(db.mobs, name)
+    local ok, reason, resolved = RemoveMobFromList(db.mobs, name, db.partialMatches)
     if ok then
       ApplyMacro()
       Print("Removed: " .. resolved .. (InCombatLockdown() and " (queued until combat ends)" or ""))
@@ -893,11 +992,16 @@ local function HandleSlash(msg)
     if #db.mobs == 0 then
       Print("Tracked mobs: (none)")
     else
-      Print("Tracked mobs: " .. table.concat(db.mobs, ", "))
+      local display = {}
+      for i, mob in ipairs(db.mobs) do
+        display[i] = IsPartialMatch(db.partialMatches, mob) and (mob .. " (partial)") or mob
+      end
+      Print("Tracked mobs: " .. table.concat(display, ", "))
     end
     Print(string.format("Mark: %d | Sound: %s", db.markIndex, db.soundEnabled and "on" or "off"))
   elseif cmd == "clear" then
     wipe(db.mobs)
+    wipe(db.partialMatches)
     ApplyMacro()
     Print("Cleared tracked mobs.")
   elseif cmd == "mark" then
@@ -958,6 +1062,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
     MobSpotterDB = MobSpotterDB or {}
     db = MobSpotterDB
     if type(db.mobs) ~= "table" then db.mobs = {} end
+    if type(db.partialMatches) ~= "table" then db.partialMatches = {} end
     if type(db.markIndex) ~= "number" or db.markIndex < 1 or db.markIndex > 8 then db.markIndex = DEFAULT_MARK end
     if db.soundEnabled == nil then db.soundEnabled = true end
     if db.skipTapped == nil then db.skipTapped = true end
