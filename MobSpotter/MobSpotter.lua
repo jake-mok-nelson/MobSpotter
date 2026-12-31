@@ -540,7 +540,7 @@ end
 
 RefreshAllNameplates = function()
   if not (C_NamePlate and C_NamePlate.GetNamePlates) then return end
-  for _, plate in ipairs(C_NamePlate.GetNamePlates(false) or {}) do
+  for _, plate in ipairs(C_NamePlate.GetNamePlates() or {}) do
     RefreshPlate(plate, nil)
   end
 end
@@ -548,7 +548,7 @@ end
 local function CollectNameplateCandidates()
   local candidates = {}
   if not (C_NamePlate and C_NamePlate.GetNamePlates) then return candidates end
-  for _, plate in ipairs(C_NamePlate.GetNamePlates(false) or {}) do
+  for _, plate in ipairs(C_NamePlate.GetNamePlates() or {}) do
     local unit = GetPlateUnit(plate)
     if unit and UnitExists(unit) then
       candidates[#candidates + 1] = {
