@@ -32,4 +32,4 @@ make clean     # Remove dist/ and __pycache__/
 ## Releases & CurseForge Packaging
 Releases run via `BigWigsMods/packager@v2.7.0` in [.github/workflows/ci-release.yml](.github/workflows/ci-release.yml) using `.pkgmeta` (`move-folders: MobSpotter/MobSpotter: MobSpotter` so the ZIP has a single top-level `MobSpotter/` folder).
 - Push a new `## Version:` in `MobSpotter/MobSpotter.toc` to `main` (auto-creates an annotated `v<version>` tag) or push a `v*` tag directly.
-- To enable automatic CurseForge uploads (WoW Forever `16001` is supported natively), add `## X-Curse-Project-ID: <id>` to `MobSpotter/MobSpotter.toc` and set the `CF_API_TOKEN` GitHub Actions secret. (Optional: `WAGO_API_TOKEN`, `WOWI_API_TOKEN`.)
+- Requires the `CF_PROJECT_ID` repository variable (numeric CurseForge Project ID) and `CF_API_TOKEN` secret in GitHub Actions settings. Releases fail before tagging if `CF_PROJECT_ID` is missing or non-numeric. (Optional secrets: `WAGO_API_TOKEN`, `WOWI_API_TOKEN`.)
