@@ -3,12 +3,13 @@
 Instructions for coding agents working in this World of Warcraft addon repository.
 
 ## Repository Structure
-- `<AddonName>/` (initially `MyAddon/`) — **Clean shipping addon folder.** Contains only `.toc`, `.lua`, `.xml`, `.tga`, `.blp`, `.ttf`, `.otf`, plus `OFL.txt`/`LICENSE*` if bundled. Never place scripts, screenshots, PNGs, JPGs, or scratch files here.
+- `MobSpotter/` — **Clean shipping addon folder.** Contains only `.toc`, `.lua`, `.xml`, `.tga`, `.blp`, `.ttf`, `.otf`, plus `OFL.txt`/`LICENSE*` if bundled. Never place scripts, screenshots, PNGs, JPGs, or scratch files here.
 - `scripts/verify_addon.py` — Off-client verifier (stdlib only): clean folder, TOC `Interface`/`Version`, exact Linux casing, XML well-formedness, TGA headers, static TTF headers + `cmap` glyph coverage, Lua balance, and `16001` anti-patterns.
-- `scripts/install.sh` — Safely syncs `<AddonName>/` to WoW `AddOns/<AddonName>` (refuses to target `AddOns/` directly or missing parent directories).
-- `Makefile` — Auto-discovers `<AddonName>/<AddonName>.toc` (`test`, `install`, `build`, `clean`).
+- `scripts/install.sh` — Safely syncs `MobSpotter/` to WoW `AddOns/MobSpotter` (refuses to target `AddOns/` directly or missing parent directories).
+- `Makefile` — Auto-discovers `MobSpotter/MobSpotter.toc` (`test`, `install`, `build`, `clean`).
 - `.luacheckrc` — Lua 5.1 lint config (auto-run by `make test` when `luacheck` is installed).
-- `.github/workflows/ci-release.yml` — Runs `make test` first (fail fast), then headless `wowless` (`elune` taint-aware Lua 5.1) with per-ref `cancel-in-progress: true`, and publishes via `BigWigsMods/packager` (using `.pkgmeta` `move-folders`) when `## Version:` in `.toc` has no matching `v<version>` tag or when a `v*` tag is pushed.
+- `.pkgmeta` — `BigWigsMods/packager` config (`package-as: MobSpotter`, `move-folders: MobSpotter/MobSpotter: MobSpotter` to avoid double-nesting, and `ignore` list).
+- `.github/workflows/ci-release.yml` — Runs `make test` first (fail fast), then headless `wowless` (`elune` taint-aware Lua 5.1; matches `ADDON_LOADED` `true|false` because of `Bindings.xml`) with per-ref `cancel-in-progress: true`. On `main` push with an unreleased `## Version:` (or manual `v*` tag push), validates repo variable `CF_PROJECT_ID` (before tagging), creates/pushes an annotated `v<version>` tag, and runs `BigWigsMods/packager` `v2.7.0` `release.sh -p "$CF_PROJECT_ID"` with shell-overridden `GITHUB_REF`/`GITHUB_REF_NAME` (prevents `Found future tag` skip) using `GH_API_TOKEN` + `CF_API_TOKEN` (optional: `WAGO_API_TOKEN`, `WOWI_API_TOKEN`).
 
 ## Commands
 ```bash
@@ -18,12 +19,14 @@ make build     # Verify and build dist/<AddonName>-<version>.zip
 make clean     # Remove dist/ and __pycache__/
 ```
 - **Reload vs restart:** `.lua`/`.xml` edits apply with `/reload`. Adding/modifying `.tga`, `.blp`, `.ttf`, or `.toc` requires a **full WoW client restart**.
-- **Single source of truth for version:** Edit `## Version:` in `<AddonName>.toc` only. `Core.lua` reads `C_AddOns.GetAddOnMetadata(NS.Name, "Version")`, `Makefile` reads the `.toc`, and pushing a new version to `main` automatically tags and publishes a GitHub Release.
+- **Single source of truth for version:** Edit `## Version:` in `MobSpotter/MobSpotter.toc` only. `Makefile` reads the `.toc`, and pushing a new version to `main` automatically tags and publishes to CurseForge (`CF_PROJECT_ID=1893697`) and GitHub Releases (`MobSpotter-v<version>-forever.zip` + `release.json`).
 
 ## WoW (`16001` / 12.0-Engine) Guardrails
-1. **Never mutate Blizzard global tables/strings/colors.** Calling `NORMAL_FONT_COLOR:SetRGB(...)` or rewriting global strings taints combat execution.
-2. **No custom fields or `HookScript` on secure combat frames.** Store per-frame state in local weak-keyed tables (`setmetatable({}, { __mode = "k" })`). Wrap `hooksecurefunc` callbacks with `NS.SafeHook`.
-3. **Guard secret values.** Check `NS.IsSecret(val)` (`issecretvalue ~= nil and issecretvalue(val)`) before comparing, indexing, or branching on unit/aura values. Skip `EnumerateFrames()` scans during `InCombatLockdown()`.
-4. **Lua traps:** Never use `ipairs({ _G.Foo, _G.Bar })` (stops at first `nil`). Never write `cond and boolExpr or true`. Never mix `SecureActionButtonTemplate` with `BackdropTemplate` (use a non-secure parent holder).
-5. **Textures & fonts:** Use uncompressed 32-bit RGBA power-of-two `.tga` files, static `.ttf` fonts (no `fvar`), and bundle `OFL.txt` inside the addon folder whenever shipping SIL OFL fonts.
-6. **Exact Linux casing:** Match `.toc` and `Media/` paths identically.
+1. **Keep `SecureActionButtonTemplate` pure.** Never mix with `BackdropTemplate`, `SetMovable`, or drag handlers (attach secure child to a non-secure `holder` and use `HookScript`). Set `useOnKeyDown = false` and use numbered attributes (`type1`, `macrotext1`) when mixing mouse buttons. Defer secure attribute updates and show/hide during `InCombatLockdown()`.
+2. **Never call `SetRaidTarget()`.** Emit `/tm [@target,exists,nodead] <mark>` inside `macrotext1` instead. Use `Interface\TargetingFrame\UI-RaidTargetingIcon_<1..8>` (not `SetRaidTargetIconTexture` alone).
+3. **Guard secret values.** Wrap unit reads (`UnitName`, `UnitGUID`, `GetRaidTargetIndex`, `UnitIsTapDenied`) with `IsSecret`/`Plain` (`issecretvalue ~= nil and issecretvalue(v)`).
+4. **WoW Forever (`wowf`) API & macro traps:** Call `C_NamePlate.GetNamePlates()` with 0 args. Use `/targetexact` for exact names and `/target` for prefix fallback on partial entries (substring matching runs on visible nameplates). Avoid `ipairs({ _G.Foo, _G.Bar })` nil-hole traps and `cond and boolExpr or true`.
+5. **Textures & XML:** Use uncompressed 32-bit RGBA power-of-two `.tga` files and non-self-closing `<Binding ...></Binding>` tags in `Bindings.xml`.
+6. **Exact Linux casing:** Match `.toc` and `MinimapIcon` paths identically.
+7. **Self-tests:** Keep pure helpers covered by `RunSelfTest()` (`/ms test`), and run `make test` (`verify_addon.py` + `luacheck`) before pushing.
+8. **Keep `AGENTS.md` accurate:** Update this file whenever drift is found between it and the repo, workflow, or CI behavior.
