@@ -21,7 +21,7 @@ local flashUntil = 0
 local spottedGUIDs = {}
 local lastTargetedGUID
 local fallbackCycleIndex = 0
-local lastTargetSkippedTapped = false
+local lastFallbackSawTappedPlate = false
 
 local function IsSecret(v)
   return issecretvalue ~= nil and issecretvalue(v) or false
@@ -43,15 +43,18 @@ local function IsPartialMatch(partialMatches, name)
   return type(partialMatches) == "table" and type(name) == "string" and partialMatches[name:lower()] == true
 end
 
+local function IsNameMatch(mob, name, partialMatches)
+  if type(mob) ~= "string" or mob == "" or type(name) ~= "string" or name == "" then return false end
+  local mobLower = mob:lower()
+  local needle = name:lower()
+  return mobLower == needle or (IsPartialMatch(partialMatches, mob) and needle:find(mobLower, 1, true) ~= nil)
+end
+
 local function IsTrackedName(mobs, name, partialMatches)
   if type(mobs) ~= "table" or type(name) ~= "string" or name == "" then return false end
-  local needle = name:lower()
   for _, mob in ipairs(mobs) do
-    if type(mob) == "string" and mob ~= "" then
-      local mobLower = mob:lower()
-      if mobLower == needle or (IsPartialMatch(partialMatches, mob) and needle:find(mobLower, 1, true) ~= nil) then
-        return true
-      end
+    if IsNameMatch(mob, name, partialMatches) then
+      return true
     end
   end
   return false
@@ -126,6 +129,25 @@ local function BuildPlateMacroText(markIndex)
     lines[#lines + 1] = line
   end
   return table.concat(lines, "\n")
+end
+
+local function GetFallbackMobs(mobs, candidates, partialMatches)
+  if type(mobs) ~= "table" or #mobs == 0 then return {} end
+  if type(candidates) ~= "table" or #candidates == 0 then return mobs end
+  local unseen = {}
+  for _, mob in ipairs(mobs) do
+    local seen = false
+    for _, c in ipairs(candidates) do
+      if c.unit and not c.dead and IsNameMatch(mob, c.name, partialMatches) then
+        seen = true
+        break
+      end
+    end
+    if not seen then
+      unseen[#unseen + 1] = mob
+    end
+  end
+  return #unseen > 0 and unseen or mobs
 end
 
 local function SelectNextMatch(mobs, candidates, lastGUID, skipTapped, partialMatches)
@@ -215,7 +237,7 @@ local function UpdateButtonVisual()
   end
 end
 
-local function ApplyMacro(targetPlateUnit, skipAllTapped)
+local function ApplyMacro(targetPlateUnit, fallbackMobs)
   if not btn then return end
   if InCombatLockdown() then
     pendingMacroUpdate = true
@@ -228,10 +250,9 @@ local function ApplyMacro(targetPlateUnit, skipAllTapped)
   if targetPlateUnit and plateTargetBtn then
     plateTargetBtn:SetAttribute("unit", targetPlateUnit)
     btn:SetAttribute("macrotext1", BuildPlateMacroText(db.markIndex))
-  elseif skipAllTapped then
-    btn:SetAttribute("macrotext1", "")
   else
-    btn:SetAttribute("macrotext1", BuildMacroText(db.mobs, db.markIndex, fallbackCycleIndex > 0 and fallbackCycleIndex or nil, db.partialMatches))
+    local list = fallbackMobs or db.mobs
+    btn:SetAttribute("macrotext1", BuildMacroText(list, db.markIndex, fallbackCycleIndex > 0 and fallbackCycleIndex or nil, db.partialMatches))
   end
   UpdateButtonVisual()
 end
@@ -643,7 +664,7 @@ local function CollectNameplateCandidates()
         unit = unit,
         guid = Plain(UnitGUID(unit)),
         name = Plain(UnitName(unit)),
-        dead = UnitIsDead(unit) == true,
+        dead = Plain(UnitIsDead(unit)) == true,
         tapDenied = IsTapDenied(unit),
       }
     end
@@ -765,19 +786,20 @@ local function CreateSpotterButton()
 
   btn:HookScript("PreClick", function(_, mouseButton, down)
     if down or mouseButton ~= "LeftButton" then return end
-    lastTargetSkippedTapped = false
+    lastFallbackSawTappedPlate = false
     if InCombatLockdown() or #db.mobs == 0 then return end
     local skipTapped = db.skipTapped ~= false
-    local chosen, sawTrackedPlate = SelectNextMatch(db.mobs, CollectNameplateCandidates(), lastTargetedGUID, skipTapped, db.partialMatches)
+    local candidates = CollectNameplateCandidates()
+    local chosen, sawTrackedPlate = SelectNextMatch(db.mobs, candidates, lastTargetedGUID, skipTapped, db.partialMatches)
     if chosen then
       lastTargetedGUID = chosen.guid
-      ApplyMacro(chosen.unit, false)
-    elseif sawTrackedPlate and skipTapped then
-      lastTargetSkippedTapped = true
-      ApplyMacro(nil, true)
+      ApplyMacro(chosen.unit)
     else
-      fallbackCycleIndex = (fallbackCycleIndex % #db.mobs) + 1
-      ApplyMacro(nil, false)
+      -- Don't suppress /targetexact when only tapped nameplates are visible; untagged mobs may be off-nameplate.
+      local fallbackMobs = (sawTrackedPlate and skipTapped) and GetFallbackMobs(db.mobs, candidates, db.partialMatches) or db.mobs
+      lastFallbackSawTappedPlate = sawTrackedPlate and skipTapped
+      fallbackCycleIndex = (fallbackCycleIndex % #fallbackMobs) + 1
+      ApplyMacro(nil, fallbackMobs)
     end
   end)
 
@@ -795,17 +817,17 @@ local function CreateSpotterButton()
       Print("No mobs configured. Middle-click with a mob targeted or use /ms add <name>.")
       return
     end
-    if lastTargetSkippedTapped then
-      Print("All visible tracked mobs are already tapped.")
-      return
-    end
     if not UnitExists("target") or UnitIsDead("target") then return end
 
     local rawName = UnitName("target")
     if not IsSecret(rawName) and not IsTrackedName(db.mobs, rawName, db.partialMatches) then return end
 
     if db.skipTapped ~= false and IsTapDenied("target") then
-      Print("Target is already tapped (enable enemy nameplates to auto-skip).")
+      if lastFallbackSawTappedPlate then
+        Print("Visible tracked mobs are tapped and the closest match is tapped.")
+      else
+        Print("Target is already tapped (enable enemy nameplates to auto-skip).")
+      end
       return
     end
 
@@ -949,6 +971,12 @@ local function RunSelfTest()
   local tappedOnly = { { unit = "nameplate1", guid = "g1", name = "Alpha", dead = false, tapDenied = true } }
   local cNone, sawTapped = SelectNextMatch(multi, tappedOnly, nil, true)
   assert(cNone == nil and sawTapped == true, "should report sawTrackedPlate when all matches are tapped")
+  local fbUnseen = GetFallbackMobs(multi, tappedOnly)
+  assert(#fbUnseen == 1 and fbUnseen[1] == "Beta", "fallback should prefer unseen tracked mobs over tapped-plate names")
+  local fbAll = GetFallbackMobs({ "Alpha" }, tappedOnly)
+  assert(#fbAll == 1 and fbAll[1] == "Alpha", "fallback should still search single tracked mob off-nameplate")
+  local fbPart = GetFallbackMobs({ "Alpha", "Beta" }, { { unit = "nameplate2", guid = "g2", name = "Elder Alpha", dead = false, tapDenied = true } }, { alpha = true })
+  assert(#fbPart == 1 and fbPart[1] == "Beta", "fallback should exclude partial-matched tapped-plate names")
 
   local partial = { beta = true }
   assert(not IsTrackedName(multi, "Elder Alpha Wolf", partial), "exact mob should not partial-match")
